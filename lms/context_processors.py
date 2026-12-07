@@ -1,18 +1,11 @@
-from .models import Instructor
+from .roles import resolve_user_role
 from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from urllib.parse import urlsplit
 
 
 def account_roles(request):
-    user = getattr(request, "user", None)
-    is_instructor = bool(
-        user
-        and user.is_authenticated
-        and not user.is_staff
-        and user.email
-        and Instructor.objects.filter(email__iexact=user.email).exists()
-    )
+    role_info = resolve_user_role(request)
     referer = request.META.get("HTTP_REFERER", "")
     if referer and url_has_allowed_host_and_scheme(
         referer,
@@ -22,4 +15,10 @@ def account_roles(request):
         back_url = referer
     else:
         back_url = reverse("dashboard")
-    return {"is_instructor_account": is_instructor, "back_url": back_url}
+    return {
+        "is_admin_role": role_info.is_admin,
+        "is_student_account": role_info.is_student,
+        "is_instructor_account": role_info.is_instructor,
+        "active_role_label": role_info.label,
+        "back_url": back_url,
+    }

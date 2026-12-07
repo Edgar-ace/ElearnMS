@@ -115,6 +115,8 @@ class LoginForm(AuthenticationForm):
         if not user or not role:
             return cleaned_data
 
+        if user.is_superuser and role in {"admin", "student", "instructor"}:
+            return cleaned_data
         if role == "admin" and user.is_staff:
             return cleaned_data
         if role == "student" and not user.is_staff and user.email and Student.objects.filter(email__iexact=user.email).exists():

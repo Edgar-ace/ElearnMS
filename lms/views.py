@@ -1,6 +1,7 @@
 from django.contrib import messages
 from django.contrib.auth import login as auth_login
 from django.contrib.auth import get_user_model
+from django.contrib.auth import views as auth_views
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
@@ -12,6 +13,7 @@ from .forms import (
     LessonForm,
     LessonResourceForm,
     LessonTrackerForm,
+    LoginForm,
     PaymentReviewForm,
     PaymentSubmissionForm,
     SignupForm,
@@ -20,6 +22,22 @@ from .forms import (
 )
 from .decorators import login_required_message
 from .models import Course, Enrollment, Instructor, Lesson, LessonResource, LessonTracker, Payment, Student
+from .roles import DEMO_INSTRUCTOR_EMAIL, DEMO_STUDENT_EMAIL, resolve_user_role
+
+
+class LMSLoginView(auth_views.LoginView):
+    template_name = "registrations/login.html"
+    authentication_form = LoginForm
+    redirect_authenticated_user = True
+
+    def form_valid(self, form):
+        response = super().form_valid(form)
+        user = self.request.user
+        if user.is_superuser:
+            self.request.session["active_role"] = form.cleaned_data["role"]
+        else:
+            self.request.session.pop("active_role", None)
+        return response
 
 
 def _latest_five(queryset):
@@ -43,9 +61,10 @@ def home(request):
 
 @login_required_message
 def dashboard(request):
-    student_record = _student_for_user(request.user)
+    role_info = resolve_user_role(request)
+    student_record = role_info.student
     display_name = request.user.get_full_name() or request.user.username
-    if student_record and not request.user.is_staff:
+    if role_info.is_student and student_record:
         student_enrollments = list(
             Enrollment.objects.filter(Student_id=student_record)
             .exclude(status="Cancelled")
@@ -156,8 +175,8 @@ def dashboard(request):
             "url": "lesson_tracker",
         },
     ]
-    if not request.user.is_staff:
-        instructor_record = Instructor.objects.filter(email__iexact=request.user.email).first()
+    if role_info.is_instructor:
+        instructor_record = role_info.instructor
         if instructor_record:
             taught_courses = Course.objects.filter(Instructor_id=instructor_record)
             instructor_courses = list(taught_courses.order_by("course_name"))
@@ -193,9 +212,15 @@ def dashboard(request):
             "display_name": display_name,
             "instructor_courses": instructor_courses if instructor_record else [],
         })
+    if not role_info.is_admin:
+        return render(request, "lms/home.html", {
+            "summary_cards": [],
+            "dashboard_role": "account",
+            "display_name": display_name,
+        })
     return render(request, "lms/home.html", {
         "summary_cards": summary_cards,
-        "dashboard_role": "admin" if request.user.is_staff else "account",
+        "dashboard_role": "admin",
         "display_name": display_name,
     })
 
@@ -231,18 +256,30 @@ def signup(request):
 
 @login_required_message
 def student(request):
+    role_info = resolve_user_role(request)
     username_by_email = {
         email.casefold(): username
         for email, username in get_user_model().objects.exclude(email="").values_list("email", "username")
     }
-    if not request.user.is_staff:
-        own_student = _student_for_user(request.user)
+    if get_user_model().objects.filter(username="admin").exists():
+        username_by_email.setdefault(DEMO_STUDENT_EMAIL.casefold(), "admin")
+        username_by_email.setdefault(DEMO_INSTRUCTOR_EMAIL.casefold(), "admin")
+    if not role_info.is_admin:
+        own_student = role_info.student
         if own_student:
-            own_student.account_username = username_by_email.get(own_student.email.casefold(), "No linked login")
+            own_student.account_username = (
+                request.user.username
+                if request.user.is_superuser
+                else username_by_email.get(own_student.email.casefold(), "No linked login")
+            )
             return render(request, "lms/student.html", {"students": [own_student]})
-        own_instructor = _instructor_for_user(request.user)
+        own_instructor = role_info.instructor
         if own_instructor:
-            own_instructor.account_username = username_by_email.get(own_instructor.email.casefold(), "No linked login")
+            own_instructor.account_username = (
+                request.user.username
+                if request.user.is_superuser
+                else username_by_email.get(own_instructor.email.casefold(), "No linked login")
+            )
             return render(request, "lms/student.html", {"is_instructor": True, "instructors": [own_instructor]})
         return render(request, "lms/student.html", {"students": []})
 
@@ -255,7 +292,7 @@ def student(request):
 
 @login_required_message
 def instructor(request):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Lecturer records are only available to administrators.")
         return redirect("dashboard")
     instructors = _latest_five(Instructor.objects.all())
@@ -263,6 +300,9 @@ def instructor(request):
         email.casefold(): (user_id, is_active)
         for user_id, email, is_active in get_user_model().objects.exclude(email="").values_list("id", "email", "is_active")
     }
+    admin_user = get_user_model().objects.filter(username="admin").values_list("id", "is_active").first()
+    if admin_user:
+        user_by_email.setdefault(DEMO_INSTRUCTOR_EMAIL.casefold(), admin_user)
     for instructor_record in instructors:
         account = user_by_email.get(instructor_record.email.casefold())
         instructor_record.account_status = "No account"
@@ -276,7 +316,7 @@ def instructor(request):
 @require_POST
 @login_required_message
 def approve_instructor_account(request, pk):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Only an administrator can approve instructor accounts.")
         return redirect("dashboard")
     instructor_record = get_object_or_404(Instructor, pk=pk)
@@ -294,10 +334,10 @@ def approve_instructor_account(request, pk):
 
 @login_required_message
 def course(request):
-    student_record = _student_for_user(request.user)
+    role_info = resolve_user_role(request)
     return render(request, "lms/course.html", {
         "courses": _latest_five(Course.objects.select_related("Instructor_id")),
-        "current_student": student_record,
+        "current_student": role_info.student,
     })
 
 
@@ -337,7 +377,7 @@ def _refresh_enrollment_progress(enrollment_record):
 @require_POST
 @login_required_message
 def enroll_in_course(request, pk):
-    student_record = _student_for_user(request.user)
+    student_record = resolve_user_role(request).student
     if student_record is None:
         messages.error(request, "Your account needs a student profile before you can enroll.")
         return redirect("course")
@@ -356,7 +396,7 @@ def enroll_in_course(request, pk):
 
 @login_required_message
 def pay_enrollment(request, pk):
-    student_record = _student_for_user(request.user)
+    student_record = resolve_user_role(request).student
     enrollment_record = get_object_or_404(Enrollment.objects.select_related("Course_id"), pk=pk)
     if student_record is None or enrollment_record.Student_id_id != student_record.pk:
         messages.error(request, "You can only pay for your own enrollment.")
@@ -378,14 +418,15 @@ def pay_enrollment(request, pk):
 @login_required_message
 def enrollment(request):
     enrollments = Enrollment.objects.select_related("Student_id", "Course_id")
-    student_record = _student_for_user(request.user)
-    instructor_record = _instructor_for_user(request.user)
-    is_instructor = bool(instructor_record and not request.user.is_staff)
-    if not request.user.is_staff and student_record:
+    role_info = resolve_user_role(request)
+    student_record = role_info.student
+    instructor_record = role_info.instructor
+    is_instructor = role_info.is_instructor
+    if role_info.is_student and student_record:
         enrollments = enrollments.filter(Student_id=student_record)
-    elif is_instructor:
+    elif is_instructor and instructor_record:
         enrollments = enrollments.filter(Course_id__Instructor_id=instructor_record)
-    elif not request.user.is_staff:
+    elif not role_info.is_admin:
         enrollments = enrollments.none()
     return render(
         request,
@@ -396,14 +437,15 @@ def enrollment(request):
 
 @login_required_message
 def payment(request):
-    if not request.user.is_staff and _instructor_for_user(request.user):
+    role_info = resolve_user_role(request)
+    if role_info.is_instructor:
         messages.error(request, "Payment records are available to students and administrators.")
         return redirect("dashboard")
     payments = Payment.objects.select_related("Enrollment_id__Student_id", "Enrollment_id__Course_id")
-    student_record = _student_for_user(request.user)
-    if not request.user.is_staff and student_record:
+    student_record = role_info.student
+    if role_info.is_student and student_record:
         payments = payments.filter(Enrollment_id__Student_id=student_record)
-    elif not request.user.is_staff:
+    elif not role_info.is_admin:
         payments = payments.none()
     return render(
         request,
@@ -418,10 +460,11 @@ def payment(request):
 
 @login_required_message
 def lesson(request):
-    student_record = _student_for_user(request.user)
-    instructor_record = _instructor_for_user(request.user)
+    role_info = resolve_user_role(request)
+    student_record = role_info.student
+    instructor_record = role_info.instructor
     lesson_rows = []
-    if student_record and not request.user.is_staff:
+    if role_info.is_student and student_record:
         student_enrollments = Enrollment.objects.filter(
             Student_id=student_record,
             status__in=("Active", "Completed"),
@@ -434,25 +477,26 @@ def lesson(request):
                 tracker = LessonTracker.objects.filter(Enrollment_id=enrollment_record, Lesson_id=lesson_record).first()
                 lesson_rows.append((lesson_record, enrollment_record, tracker, lesson_record.resources.all()))
         lessons = []
-    elif instructor_record and not request.user.is_staff:
+    elif role_info.is_instructor and instructor_record:
         lessons = _latest_five(Lesson.objects.filter(Course_id__Instructor_id=instructor_record).select_related("Course_id").prefetch_related("resources"))
     else:
-        lessons = _latest_five(Lesson.objects.select_related("Course_id").prefetch_related("resources")) if request.user.is_staff else []
+        lessons = _latest_five(Lesson.objects.select_related("Course_id").prefetch_related("resources")) if role_info.is_admin else []
     return render(request, "lms/lesson.html", {
         "lessons": lessons, "lesson_rows": lesson_rows,
-        "is_student": student_record is not None and not request.user.is_staff,
-        "is_instructor": instructor_record is not None and not request.user.is_staff,
+        "is_student": role_info.is_student,
+        "is_instructor": role_info.is_instructor,
     })
 
 
 @login_required_message
 def open_lesson_resource(request, pk):
-    student_record = _student_for_user(request.user)
-    instructor_record = _instructor_for_user(request.user)
+    role_info = resolve_user_role(request)
+    student_record = role_info.student
+    instructor_record = role_info.instructor
     resource = get_object_or_404(LessonResource.objects.select_related("Lesson_id__Course_id"), pk=pk)
-    if request.user.is_staff or (instructor_record and resource.Lesson_id.Course_id.Instructor_id_id == instructor_record.pk):
+    if role_info.is_admin or (role_info.is_instructor and instructor_record and resource.Lesson_id.Course_id.Instructor_id_id == instructor_record.pk):
         return redirect(resource.url)
-    if student_record is None:
+    if not role_info.is_student or student_record is None:
         messages.error(request, "This resource is only available to enrolled students and the course instructor.")
         return redirect("lesson")
     enrollment_record = get_object_or_404(
@@ -477,17 +521,18 @@ def open_lesson_resource(request, pk):
 
 @login_required_message
 def lesson_resources(request):
-    instructor_record = _instructor_for_user(request.user)
-    if not request.user.is_staff and instructor_record is None:
+    role_info = resolve_user_role(request)
+    instructor_record = role_info.instructor
+    if not role_info.is_admin and instructor_record is None:
         messages.error(request, "Only instructors and administrators can manage lesson resources.")
         return redirect("lesson")
     eligible_lessons = Lesson.objects.select_related("Course_id")
-    if not request.user.is_staff:
+    if not role_info.is_admin:
         eligible_lessons = eligible_lessons.filter(Course_id__Instructor_id=instructor_record)
     form = LessonResourceForm(request.POST or None)
     form.fields["Lesson_id"].queryset = eligible_lessons
     resources = LessonResource.objects.select_related("Lesson_id__Course_id")
-    if not request.user.is_staff:
+    if not role_info.is_admin:
         resources = resources.filter(Lesson_id__Course_id__Instructor_id=instructor_record)
     if request.method == "POST" and form.is_valid():
         form.save()
@@ -501,12 +546,13 @@ def lesson_tracker(request):
     trackers = LessonTracker.objects.select_related(
         "Enrollment_id", "Lesson_id", "Enrollment_id__Student_id", "Enrollment_id__Course_id"
     )
-    student_record = _student_for_user(request.user)
-    instructor_record = _instructor_for_user(request.user)
-    if not request.user.is_staff:
-        if student_record:
+    role_info = resolve_user_role(request)
+    student_record = role_info.student
+    instructor_record = role_info.instructor
+    if not role_info.is_admin:
+        if role_info.is_student and student_record:
             trackers = trackers.filter(Enrollment_id__Student_id=student_record)
-        elif instructor_record:
+        elif role_info.is_instructor and instructor_record:
             trackers = trackers.filter(Enrollment_id__Course_id__Instructor_id=instructor_record)
         else:
             trackers = trackers.none()
@@ -515,14 +561,14 @@ def lesson_tracker(request):
         "lms/lesson_tracker.html",
         {
             "trackers": _latest_five(trackers),
-            "can_manage_trackers": request.user.is_staff,
-            "is_instructor": bool(instructor_record and not request.user.is_staff),
+            "can_manage_trackers": role_info.is_admin,
+            "is_instructor": role_info.is_instructor,
         },
     )
 
 
 def _add_model(request, form_class, template_name, page_title, return_url, success_message):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Only staff can manage records directly.")
         return redirect("dashboard")
     form = form_class(request.POST or None)
@@ -539,7 +585,7 @@ def _add_model(request, form_class, template_name, page_title, return_url, succe
 
 
 def _edit_model(request, model, form_class, template_name, page_title, return_url, success_message, pk):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Only staff can manage records directly.")
         return redirect("dashboard")
     instance = get_object_or_404(model, pk=pk)
@@ -557,7 +603,7 @@ def _edit_model(request, model, form_class, template_name, page_title, return_ur
 
 
 def _delete_model(request, model, return_url, success_message, pk):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Only staff can manage records directly.")
         return redirect("dashboard")
     instance = get_object_or_404(model, pk=pk)
@@ -658,7 +704,7 @@ def delete_enrollment(request, pk):
 
 @login_required_message
 def edit_payment(request, pk):
-    if not request.user.is_staff:
+    if not resolve_user_role(request).is_admin:
         messages.error(request, "Only an administrator can verify payments.")
         return redirect("payment")
     return _edit_model(request, Payment, PaymentReviewForm, "lms/add_payment.html", "Verify payment", "payment", "Payment updated.", pk)
